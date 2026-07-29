@@ -4,6 +4,10 @@ from genlayer import *
 import json
 
 
+def _addr_key(address) -> str:
+    return str(address).strip().lower()
+
+
 class WarrantyClaimHandler(gl.Contract):
     warranties: TreeMap[str, str]
     warranty_count: bigint
@@ -17,12 +21,14 @@ class WarrantyClaimHandler(gl.Contract):
     @gl.public.write
     def register_warranty(
         self,
-        owner: str,
         product_name: str,
         purchase_date: str,
         warranty_period_months: str,
         coverage_terms: str,
     ) -> None:
+        # The owner is whoever registers the warranty, not a name they typed, so
+        # nobody can register a warranty in another party's name or file against it.
+        owner = _addr_key(gl.message.sender_address.as_hex)
         warranty_id = str(int(self.warranty_count))
         self.warranties[warranty_id] = json.dumps({
             "id": warranty_id,
@@ -42,17 +48,24 @@ class WarrantyClaimHandler(gl.Contract):
         claim_date: str,
         issue_description: str,
     ) -> None:
+        warranty_id = str(warranty_id)
         warranty_raw = self.warranties.get(warranty_id, None)
         if warranty_raw is None:
             raise gl.vm.UserError("[EXPECTED] Warranty not found")
         warranty = json.loads(warranty_raw)
         if warranty["status"] != "ACTIVE":
             raise gl.vm.UserError("[EXPECTED] Warranty is not active")
+        if _addr_key(gl.message.sender_address.as_hex) != warranty["owner"]:
+            raise gl.vm.UserError("[EXPECTED] Only the warranty owner may file a claim")
 
-        product_name = warranty["product_name"]
-        purchase_date = warranty["purchase_date"]
-        warranty_period_months = warranty["warranty_period_months"]
-        coverage_terms = warranty["coverage_terms"]
+        # Storage returns whatever shape the caller sent (the CLI turns a bare
+        # number into an int), so coerce before building the prompt.
+        product_name = str(warranty["product_name"])
+        purchase_date = str(warranty["purchase_date"])
+        warranty_period_months = str(warranty["warranty_period_months"])
+        coverage_terms = str(warranty["coverage_terms"])
+        claim_date = str(claim_date)
+        issue_description = str(issue_description)
 
         def evaluate() -> str:
             task = (
@@ -107,7 +120,13 @@ class WarrantyClaimHandler(gl.Contract):
 
         result_str = gl.eq_principle.prompt_comparative(
             evaluate,
-            principle="The decision field must match exactly between validators.",
+            principle=(
+                "The decision and remedy fields must BOTH match exactly between validators. "
+                "Both drive state: REPLACEMENT and REFUND close the warranty while REPAIR "
+                "leaves it active, so validators that agreed on the decision but differed on "
+                "the remedy would disagree about whether the warranty still exists. Only the "
+                "wording of reasoning may differ."
+            ),
         )
         result = json.loads(result_str)
 
@@ -129,8 +148,24 @@ class WarrantyClaimHandler(gl.Contract):
             self.warranties[warranty_id] = json.dumps(warranty)
 
     @gl.public.view
+    def get_claim_result(self, claim_id: str) -> str:
+        """Composition surface: only the fields validators had to agree on.
+
+        decision and remedy are bound together in the equivalence rule because
+        both drive state, so another contract can act on either one safely.
+        """
+        data = self.claims.get(str(claim_id), None)
+        if data is None:
+            return json.dumps({"error": "Claim not found"})
+        result = json.loads(data)["result"]
+        return json.dumps({
+            "decision": result["decision"],
+            "remedy": result["remedy"],
+        })
+
+    @gl.public.view
     def get_warranty(self, warranty_id: str) -> str:
-        data = self.warranties.get(warranty_id, None)
+        data = self.warranties.get(str(warranty_id), None)
         if data is None:
             return json.dumps({"error": "Warranty not found"})
         return data
@@ -145,7 +180,7 @@ class WarrantyClaimHandler(gl.Contract):
 
     @gl.public.view
     def get_claim(self, claim_id: str) -> str:
-        data = self.claims.get(claim_id, None)
+        data = self.claims.get(str(claim_id), None)
         if data is None:
             return json.dumps({"error": "Claim not found"})
         return data
